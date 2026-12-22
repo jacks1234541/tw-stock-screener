@@ -40,7 +40,14 @@ function Write-Log([string]$text) {
 Write-Log "===== START $(Get-Date) ====="
 
 try {
+    # See run_daily.ps1 for why: "2>&1 | Out-String" under
+    # $ErrorActionPreference = "Stop" throws on the first stderr line, truncating
+    # any traceback before it's fully captured. Switch to "Continue" for these
+    # calls only, so a full traceback actually reaches the log on failure.
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     $out1 = & $venvPython margin_catchup.py 2>&1 | Out-String
+    $ErrorActionPreference = $prevEAP
     Write-Log $out1
     $catchupExit = $LASTEXITCODE
 
@@ -51,7 +58,9 @@ try {
     }
     if ($catchupExit -ne 0) { throw "margin_catchup.py failed, exit code $catchupExit" }
 
+    $ErrorActionPreference = "Continue"
     $out2 = & $venvPython build_dashboard.py 2>&1 | Out-String
+    $ErrorActionPreference = $prevEAP
     Write-Log $out2
     if ($LASTEXITCODE -ne 0) { throw "build_dashboard.py failed, exit code $LASTEXITCODE" }
 
@@ -71,8 +80,30 @@ try {
         git commit -m $commitMsg
         if ($LASTEXITCODE -ne 0) { throw "git commit failed, exit code $LASTEXITCODE" }
 
-        git push
-        if ($LASTEXITCODE -ne 0) { throw "git push failed, exit code $LASTEXITCODE" }
+        # Retry a few times: right after waking from low-power idle, the network
+        # adapter may not be fully reconnected yet, causing a transient push failure.
+        # Redirecting stderr to a file (even with "2>", not just "2>&1") still gets
+        # wrapped into a terminating NativeCommandError under Stop in Windows
+        # PowerShell 5.1 - it is capturing the stream at all that triggers it, not
+        # specifically merging it with stdout. So this block also needs EAP =
+        # Continue, or every push (even a successful one) throws before
+        # $LASTEXITCODE is even checked.
+        $pushOk = $false
+        $maxAttempts = 3
+        $prevEAP = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            $errFile = Join-Path $env:TEMP "tw_stock_git_push_err.txt"
+            git push 2> $errFile
+            $pushExitCode = $LASTEXITCODE
+            $errText = if (Test-Path $errFile) { Get-Content $errFile -Raw } else { "" }
+            Remove-Item $errFile -ErrorAction SilentlyContinue
+            if ($pushExitCode -eq 0) { $pushOk = $true; break }
+            Write-Log "git push attempt $attempt/$maxAttempts failed (exit $pushExitCode): $errText"
+            if ($attempt -lt $maxAttempts) { Start-Sleep -Seconds 15 }
+        }
+        $ErrorActionPreference = $prevEAP
+        if (-not $pushOk) { throw "git push failed after $maxAttempts attempts" }
         Write-Log "Pushed successfully. https://jacks1234541.github.io/tw-stock-screener/ will update within a minute or two."
     }
 
