@@ -70,6 +70,83 @@ def get_all_daily_price() -> pd.DataFrame:
     return df[["code", "name", "volume", "open", "high", "low", "close", "change", "transactions"]]
 
 
+def get_all_daily_price_for_date(trade_date: date) -> pd.DataFrame:
+    """指定歷史交易日的全上市股票收盤行情，給 backfill.py 補過去缺的日子用。
+
+    get_all_daily_price() 用的 openapi STOCK_DAY_ALL 端點只有「最新一個交易日」
+    這個固定快照、沒有日期參數，沒辦法回頭查任何過去的日子；這裡改用
+    www.twse.com.tw/rwd 的 MI_INDEX（有 date 參數），資料跟 STOCK_DAY_ALL
+    是同一批每日收盤行情，只是舊式端點才支援查歷史日期，欄位名稱不同。
+    """
+    date_str = trade_date.strftime("%Y%m%d")
+    payload = _get_json_with_retry(
+        f"{TWSE_RWD}/afterTrading/MI_INDEX",
+        params={"date": date_str, "type": "ALLBUT0999", "response": "json"},
+    )
+    cols = ["code", "name", "volume", "open", "high", "low", "close", "change", "transactions"]
+    if not payload or payload.get("stat") != "OK" or not payload.get("tables"):
+        return pd.DataFrame(columns=cols)
+
+    price_table = next(
+        (t for t in payload["tables"] if "證券代號" in (t.get("fields") or [])), None)
+    if price_table is None or not price_table.get("data"):
+        return pd.DataFrame(columns=cols)
+
+    df = pd.DataFrame(price_table["data"], columns=price_table["fields"])
+    df = df[df["證券代號"].str.match(_ORDINARY_STOCK_CODE)]
+    # 「漲跌價差」只給變動的絕對值，正負號另外藏在「漲跌(+/-)」那欄的 HTML
+    # 字串裡（例如 "<p style= color:green>-</p>"），要自己從裡面的文字符號
+    # 還原正負號，否則下跌的股票 change 會被誤算成正數。
+    sign = df["漲跌(+/-)"].map(lambda s: -1 if "-" in str(s) else 1)
+    out = pd.DataFrame({
+        "code": df["證券代號"],
+        "name": df["證券名稱"].str.strip(),
+        "volume": df["成交股數"].map(_to_number),
+        "open": df["開盤價"].map(_to_number),
+        "high": df["最高價"].map(_to_number),
+        "low": df["最低價"].map(_to_number),
+        "close": df["收盤價"].map(_to_number),
+        "change": df["漲跌價差"].map(_to_number) * sign,
+        "transactions": df["成交筆數"].map(_to_number),
+    })
+    return out.reset_index(drop=True)
+
+
+def get_margin_balance_for_date(trade_date: date) -> pd.DataFrame:
+    """指定歷史交易日的全上市股票融資餘額，給 backfill.py 補過去缺的日子用。
+
+    道理跟 get_all_daily_price_for_date() 一樣：get_margin_balance() 用的
+    openapi MI_MARGN 端點沒有日期參數，改用 www.twse.com.tw/rwd 的同名端點
+    （有 date 參數）。
+    """
+    date_str = trade_date.strftime("%Y%m%d")
+    payload = _get_json_with_retry(
+        f"{TWSE_RWD}/marginTrading/MI_MARGN",
+        params={"date": date_str, "selectType": "ALL", "response": "json"},
+    )
+    cols = ["code", "margin_balance", "margin_balance_prev"]
+    if not payload or payload.get("stat") != "OK" or not payload.get("tables"):
+        return pd.DataFrame(columns=cols)
+
+    margin_table = next(
+        (t for t in payload["tables"] if "代號" in (t.get("fields") or [])), None)
+    if margin_table is None or not margin_table.get("data"):
+        return pd.DataFrame(columns=cols)
+
+    # 這個端點的欄位名稱有重複（融資/融券都各有「買進/賣出/...前日餘額/今日餘額」），
+    # pandas 用 fields 當表頭會自動把重複的欄位名加上 .1 等後綴消歧義，前 8 欄
+    # 是融資（代號,名稱,買進,賣出,現金償還,前日餘額,今日餘額,次一營業日限額），
+    # 所以「前日餘額」「今日餘額」固定對應到原始資料的第 6、7 欄（index 5, 6）。
+    df = pd.DataFrame(margin_table["data"])
+    out = pd.DataFrame({
+        "code": df[0],
+        "margin_balance_prev": df[5].map(_to_number),
+        "margin_balance": df[6].map(_to_number),
+    })
+    out = out[out["code"].str.match(_ORDINARY_STOCK_CODE)]
+    return out.reset_index(drop=True)
+
+
 def get_institutional_net(trade_date: date) -> pd.DataFrame:
     """指定交易日的三大法人買賣超股數（該日非交易日則回傳空表）。"""
     date_str = trade_date.strftime("%Y%m%d")
